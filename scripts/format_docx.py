@@ -63,6 +63,9 @@ RE_H1_NUM = re.compile(r"^\d+\.[\s　]")
 RE_H2_CN = re.compile(r"^（[一二三四五六七八九十]+）")
 RE_H2_NUM = re.compile(r"^\d+\.\d+[\s　]")
 
+# 三级序号（正文内）
+RE_H3_NUM = re.compile(r"^\d+\.")
+
 # Digits only
 RE_DIGIT = re.compile(r'\d+')
 
@@ -274,28 +277,98 @@ def add_page_numbers(doc):
         p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
 
 
+def split_mixed_paragraph_text(text):
+    """Split a single merged paragraph into title/headings/body chunks.
+
+    Many source DOCX files paste the whole document into a few giant paragraphs.
+    This helper splits common government heading markers into separate logical blocks.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+
+    markers = list(re.finditer(r'(?:[一二三四五六七八九十]+、|（[一二三四五六七八九十]+）)', text))
+    if not markers:
+        return [("body", text)]
+
+    chunks = []
+    # text before first marker is usually title/opening/body
+    prefix = text[:markers[0].start()].strip()
+    if prefix:
+        chunks.append(("title_or_body", prefix))
+
+    for i, m in enumerate(markers):
+        start = m.start()
+        end = markers[i + 1].start() if i + 1 < len(markers) else len(text)
+        seg = text[start:end].strip()
+        if seg.startswith("（"):
+            chunks.append(("h2_block", seg))
+        else:
+            chunks.append(("h1_block", seg))
+    return chunks
+
+
+def expand_block(role, text):
+    """Split heading block into heading paragraph + body paragraph when needed."""
+    text = text.strip()
+    if role == "h1_block":
+        m = re.match(r'^([一二三四五六七八九十]+、[^。；：\n]{0,40})', text)
+        if m:
+            heading = m.group(1).strip()
+            body = text[len(heading):].strip()
+            result = [("h1", heading)]
+            if body:
+                result.append(("body", body))
+            return result
+        return [("h1", text)]
+    if role == "h2_block":
+        m = re.match(r'^(（[一二三四五六七八九十]+）[^。；：\n]{0,40})', text)
+        if m:
+            heading = m.group(1).strip()
+            body = text[len(heading):].strip()
+            result = [("h2", heading)]
+            if body:
+                result.append(("body", body))
+            return result
+        return [("h2", text)]
+    return [("body", text)]
+
+
 def process_docx(input_path, output_path, template_path=None, add_page_numbers_flag=False):
     """Process a DOCX file with official document formatting."""
-    doc = Document(input_path)
+    src = Document(input_path)
     template_doc = Document(template_path) if template_path else None
-    
-    # Apply page setup
+    doc = Document()
     apply_page_setup(doc, template_doc)
-    
-    # Track previous role for context
-    prev_role = None
-    
-    # Process each paragraph
-    for idx, p in enumerate(iter_paragraphs(doc)):
-        role = detect_role(p, idx, prev_role)
+
+    logical_blocks = []
+    for idx, p in enumerate(iter_paragraphs(src)):
+        text = (p.text or "").strip()
+        if not text:
+            continue
+        pieces = split_mixed_paragraph_text(text)
+        for role, piece in pieces:
+            if role == "title_or_body":
+                if not logical_blocks:
+                    logical_blocks.append(("title", piece))
+                else:
+                    logical_blocks.append(("body", piece))
+            else:
+                logical_blocks.extend(expand_block(role, piece))
+
+    if not logical_blocks:
+        doc.save(output_path)
+        print(f"Formatted: {input_path} -> {output_path}")
+        return
+
+    for idx, (role, text) in enumerate(logical_blocks):
+        p = doc.add_paragraph()
+        p.add_run(text)
         apply_paragraph_format(p, role)
-        prev_role = role
-    
-    # Add page numbers if requested
+
     if add_page_numbers_flag:
         add_page_numbers(doc)
-    
-    # Save the formatted document
+
     doc.save(output_path)
     print(f"Formatted: {input_path} -> {output_path}")
 
