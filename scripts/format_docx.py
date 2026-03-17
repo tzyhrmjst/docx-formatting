@@ -9,6 +9,12 @@ Supports:
 - First line indent
 - Separate fonts for Chinese and numbers
 - Page numbers (basic implementation)
+
+Heading detection rules:
+- Title: First paragraph or explicit "标题" style
+- H1 (一级标题): "一、", "二、", ... or "1.", "2.", ...
+- H2 (二级标题): "（一）", "（二）", ... or "1.1", "2.1", ...
+- Body: All other paragraphs with first-line indent
 """
 import argparse
 import os
@@ -25,8 +31,8 @@ from docx.oxml.ns import qn
 FONT_TITLE = "方正小标宋简体"
 FONT_BODY = "方正仿宋简体"
 FONT_BODY_EN = "Times New Roman"  # For numbers/English
-FONT_H1 = "方正黑体简体"
-FONT_H2 = "方正楷体简体"
+FONT_H1 = "方正黑体简体"  # 一级标题
+FONT_H2 = "方正楷体简体"  # 二级标题
 
 SIZE_TITLE = Pt(22)  # 2号
 SIZE_BODY = Pt(16)   # 3号
@@ -48,14 +54,21 @@ MARGINS = {
     "footer": Cm(2.5),
 }
 
+# Heading detection patterns
+# 一级标题: 一、二、三... 或 1.、2.、3.
 RE_H1_CN = re.compile(r"^[一二三四五六七八九十]+、")
+RE_H1_NUM = re.compile(r"^\d+\.[\s　]")
+
+# 二级标题: （一）（二）（三）... 或 1.1、2.1、3.1
 RE_H2_CN = re.compile(r"^（[一二三四五六七八九十]+）")
-RE_H1_NUM = re.compile(r"^\d+\.")
-RE_H2_NUM = re.compile(r"^\d+\.\d+")
+RE_H2_NUM = re.compile(r"^\d+\.\d+[\s　]")
+
+# Digits only
 RE_DIGIT = re.compile(r'\d+')
 
 
 def iter_paragraphs(doc):
+    """Iterate through all paragraphs in document including tables."""
     for p in doc.paragraphs:
         yield p
     for table in doc.tables:
@@ -69,16 +82,18 @@ def iter_paragraphs(doc):
 
 
 def iter_table_paragraphs(table):
+    """Iterate paragraphs in nested tables."""
     for row in table.rows:
         for cell in row.cells:
             for p in cell.paragraphs:
                 yield p
-            for nested in cell.tables:
+            for nested in table.tables:
                 for p in iter_table_paragraphs(nested):
                     yield p
 
 
 def set_char_spacing(run):
+    """Set character spacing (expanded) for a run."""
     rPr = run._element.get_or_add_rPr()
     spacing = rPr.find(qn("w:spacing"))
     if spacing is None:
@@ -88,21 +103,24 @@ def set_char_spacing(run):
 
 
 def set_font(run, name, size, set_spacing=True):
+    """Set font for a run, including East Asia font."""
     run.font.name = name
     run.font.size = size
-    # set East Asia font explicitly
     rPr = run._element.get_or_add_rPr()
     rFonts = rPr.find(qn("w:rFonts"))
     if rFonts is None:
         rFonts = OxmlElement("w:rFonts")
         rPr.append(rFonts)
-    rFonts.set(qn("w:eastAsia"), name)
+    rFonts.set(qn('w:eastAsia'), name)
     if set_spacing:
         set_char_spacing(run)
 
 
 def set_font_for_text(run, text, size):
-    """Set font based on text content: Chinese vs Numbers/English"""
+    """Set font based on text content: Chinese vs Numbers/English
+    
+    For body text: Chinese uses 方正仿宋, numbers use Times New Roman
+    """
     if RE_DIGIT.search(text):
         # Numbers/English: Times New Roman
         run.font.name = FONT_BODY_EN
@@ -120,62 +138,87 @@ def set_font_for_text(run, text, size):
         set_char_spacing(run)
 
 
-def detect_role(p, index):
+def detect_role(p, index, prev_role=None):
+    """Detect paragraph role: title, h1, h2, or body
+    
+    Detection order:
+    1. Title: First paragraph or explicit style
+    2. H1: 一、二、... or 1. 2. ...
+    3. H2: （一）（二）... or 1.1 2.1 ...
+    4. Body: Everything else
+    """
     text = (p.text or "").strip()
     if not text:
         return None
+    
     style = (p.style.name if p.style else "").lower()
-
-    # Explicit styles
+    
+    # Explicit Word styles
     if "title" in style:
         return "title"
     if "heading 1" in style:
         return "h1"
     if "heading 2" in style:
         return "h2"
-
-    # Numbering patterns
+    
+    # Check for heading patterns
+    # 一级标题: "一、", "二、", ... or "1.", "2.", "3."
     if RE_H1_CN.match(text) or RE_H1_NUM.match(text):
         return "h1"
+    
+    # 二级标题: "（一）", "（二）", ... or "1.1", "2.1"
     if RE_H2_CN.match(text) or RE_H2_NUM.match(text):
         return "h2"
-
-    # Visual heuristics for title
-    if index == 0 and (p.alignment == WD_ALIGN_PARAGRAPH.CENTER or len(text) < 20):
+    
+    # First paragraph is likely title if short
+    if index == 0 and len(text) < 30:
         return "title"
-
+    
     return "body"
 
 
 def apply_paragraph_format(p, role):
+    """Apply formatting based on paragraph role."""
     if role is None:
         return
+    
     pf = p.paragraph_format
+    
     if role == "title":
+        # 主标题：2号 方正小标宋简体，居中，行距36磅
         pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         pf.line_spacing = LINE_TITLE
+        pf.first_line_indent = None  # No indent for title
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         for run in p.runs:
             set_font(run, FONT_TITLE, SIZE_TITLE)
+    
     elif role == "h1":
+        # 一级标题：3号 方正黑体简体，左对齐，行距29.5磅
         pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         pf.line_spacing = LINE_BODY
+        pf.first_line_indent = None  # No indent for headings
         p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         for run in p.runs:
             set_font(run, FONT_H1, SIZE_BODY)
+    
     elif role == "h2":
+        # 二级标题：3号 方正楷体简体，左对齐，行距29.5磅
         pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         pf.line_spacing = LINE_BODY
+        pf.first_line_indent = None  # No indent for headings
         p.alignment = WD_ALIGN_PARAGRAPH.LEFT
         for run in p.runs:
             set_font(run, FONT_H2, SIZE_BODY)
+    
     else:  # body
+        # 正文：3号 方正仿宋简体，左对齐，行距29.5磅，首行缩进2字符
         pf.line_spacing_rule = WD_LINE_SPACING.EXACTLY
         pf.line_spacing = LINE_BODY
+        pf.first_line_indent = FIRST_LINE_INDENT  # 2 character indent
         p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-        # First line indent: 2 characters
-        pf.first_line_indent = FIRST_LINE_INDENT
-        # Split text and apply different fonts for numbers vs Chinese
+        
+        # For body text, split numbers and Chinese to apply different fonts
         text = (p.text or "").strip()
         if text:
             # Clear existing runs and recreate with proper fonts
@@ -190,7 +233,9 @@ def apply_paragraph_format(p, role):
 
 
 def apply_page_setup(doc, template_doc=None):
+    """Apply page setup (margins, header/footer)."""
     if template_doc is not None:
+        # Use template's page settings
         tsec = template_doc.sections[0]
         sec = doc.sections[0]
         sec.top_margin = tsec.top_margin
@@ -200,6 +245,8 @@ def apply_page_setup(doc, template_doc=None):
         sec.header_distance = tsec.header_distance
         sec.footer_distance = tsec.footer_distance
         return
+    
+    # Default margins for official documents
     sec = doc.sections[0]
     sec.top_margin = MARGINS["top"]
     sec.bottom_margin = MARGINS["bottom"]
@@ -210,17 +257,17 @@ def apply_page_setup(doc, template_doc=None):
 
 
 def add_page_numbers(doc):
-    """Add page numbers to footer: — 1 —, right aligned, 11pt Times New Roman
+    """Add page numbers to footer.
     
-    Note: This creates a placeholder. Actual page numbers need Word to calculate.
-    For dynamic page numbers, user should insert via Word.
+    Format: — 1 — (right aligned, 11pt Times New Roman)
+    Note: This creates a placeholder. Word will calculate actual page numbers.
     """
     for section in doc.sections:
         footer = section.footer
         p = footer.paragraphs[0] if footer.paragraphs else footer.add_paragraph()
         p.clear()
         
-        # Create placeholder showing the format
+        # Placeholder showing the format
         run = p.add_run("— 1 —")
         run.font.name = FONT_BODY_EN
         run.font.size = Pt(11)
@@ -228,39 +275,60 @@ def add_page_numbers(doc):
 
 
 def process_docx(input_path, output_path, template_path=None, add_page_numbers_flag=False):
+    """Process a DOCX file with official document formatting."""
     doc = Document(input_path)
     template_doc = Document(template_path) if template_path else None
+    
+    # Apply page setup
     apply_page_setup(doc, template_doc)
-
+    
+    # Track previous role for context
+    prev_role = None
+    
+    # Process each paragraph
     for idx, p in enumerate(iter_paragraphs(doc)):
-        role = detect_role(p, idx)
+        role = detect_role(p, idx, prev_role)
         apply_paragraph_format(p, role)
-
+        prev_role = role
+    
+    # Add page numbers if requested
     if add_page_numbers_flag:
         add_page_numbers(doc)
-
+    
+    # Save the formatted document
     doc.save(output_path)
+    print(f"Formatted: {input_path} -> {output_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=False)
-    parser.add_argument("--output", required=False)
-    parser.add_argument("--template", required=False)
-    parser.add_argument("--batch", required=False, help="Folder of .docx files to process")
-    parser.add_argument("--page-numbers", action="store_true", help="Add page numbers if >2 pages")
+    parser = argparse.ArgumentParser(
+        description="Format DOCX files to Chinese government official document layout"
+    )
+    parser.add_argument("--input", help="Input DOCX file")
+    parser.add_argument("--output", help="Output DOCX file")
+    parser.add_argument("--template", help="Template DOCX for page setup")
+    parser.add_argument("--batch", help="Folder of DOCX files to process")
+    parser.add_argument(
+        "--page-numbers", 
+        action="store_true", 
+        help="Add page numbers (— 1 — format)"
+    )
     args = parser.parse_args()
 
     if args.batch:
+        # Batch processing
         src = Path(args.batch)
         if not src.exists():
-            raise SystemExit("Batch folder not found")
+            raise SystemExit(f"Batch folder not found: {src}")
+        
         for file in src.glob("*.docx"):
             out = file.with_stem(file.stem + "_格式化")
             process_docx(str(file), str(out), args.template, args.page_numbers)
+        print(f"Batch complete: {len(list(src.glob('*.docx')))} files processed")
         return
 
     if not args.input or not args.output:
+        parser.print_help()
         raise SystemExit("--input and --output are required for single file")
 
     process_docx(args.input, args.output, args.template, args.page_numbers)
